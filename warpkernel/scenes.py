@@ -166,10 +166,11 @@ def animated_objects(sc, f0, f1):
     """Objects whose world matrix changes over [f0, f1] -> {name: [matrix per frame]} (camera included)."""
     names = [o.name for o in sc.objects if o.type in ("MESH", "CURVE", "CURVES", "FONT", "SURFACE", "META", "CAMERA", "POINTCLOUD")]
     mats = {n: [] for n in names}
+    objs = {o.name: o for o in sc.objects}               # looking up sc.objects[name] is a linear search: very slow with thousands of objects
     for f in range(f0, f1 + 1):
         sc.frame_set(f)
         for n in names:
-            mats[n].append(sc.objects[n].matrix_world.copy())
+            mats[n].append(objs[n].matrix_world.copy())
     moving = {}
     for n, ms in mats.items():
         a = ms[0]

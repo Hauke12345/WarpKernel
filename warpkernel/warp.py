@@ -93,11 +93,12 @@ def _moved(key, mats_t, min_px=2.0):
     return np.array(out, np.int64)
 
 
-def _beside(idx, moved):
-    """pixels of other objects within SHADOW_PX of a moving object"""
+def _beside(idx, moved, px=None):
+    """pixels of other objects within px (default SHADOW_PX) of a moving object"""
+    px = SHADOW_PX if px is None else px
     if not len(moved) or SHADOW_PX <= 0:
         return np.zeros(idx.shape, bool)
-    m = np.isin(idx, moved); k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SHADOW_PX + 1,) * 2)
+    m = np.isin(idx, moved); k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1,) * 2)
     return (cv2.dilate(m.astype(np.uint8), k) > 0) & ~m
 
 
@@ -106,7 +107,7 @@ def stale_shadow(key, gt, mats_t, src):
     mv = _moved(key, mats_t)
     if not len(mv):
         return np.zeros(src.shape, bool)
-    was, now = _beside(key.idx, mv).ravel(), _beside(gt["idx"], mv)
+    was, now = _beside(key.idx, mv).ravel(), _beside(gt["idx"], mv, SHADOW_PX // 4)
     r = np.where(src >= 0, was[np.maximum(src, 0)], False)
     return r if src.ndim == 1 else r & ~now
 
@@ -379,7 +380,7 @@ def reuse(t, cache, gt, Pt, mats_t, pred, dirty, st, span, thr, known=None, glos
         if sel.size == 0:
             break
         c, v, _, src = reproject(ck, gt, Pt, mats_t, min_w=0.3, sel=sel, want_w=True)            # clean pixels only
-        v = v & ~(stale_shadow(ck, gt, mats_t, src) & ~_beside(idx, _moved(ck, mats_t)).ravel()[sel])
+        v = v & ~(stale_shadow(ck, gt, mats_t, src) & ~_beside(idx, _moved(ck, mats_t), SHADOW_PX // 4).ravel()[sel])
         r_ = rf[sel]
         ok = v & np.where(np.isnan(r_), age <= max_age_other, r_ * age <= thr) & ~(gf[sel] & (age > max_age_glossy))
         si = sel[ok]; of[si] = c[ok]; lf[si] = False; n += int(ok.sum())

@@ -78,6 +78,39 @@ def _tflat(gt):
     return gt["_fpos"], gt["_fidx"]
 
 
+# Contact shadows: a surface right beside a moving object is darkened by it. If that spot is later seen without the object,
+# the colour stored beside it is wrong, and when only one keyframe sees the spot nothing disagrees with it (ghost outlines).
+SHADOW_PX = int(os.environ.get("KF_SHADOW", round(20 * W / 960)))
+
+
+def _moved(key, mats_t, min_px=2.0):
+    """pass indices of objects that moved more than min_px pixels between the keyframe and now"""
+    out = []
+    for i, Mt in mats_t.items():
+        d = np.abs(np.asarray(key.mats[i], float) - np.asarray(Mt, float)); far = np.linalg.norm(np.asarray(Mt, float)[:3, 3] - key.cpos)
+        if d[:3, 3].max() > min_px * key.pix * far or d[:3, :3].max() > 0.05:
+            out.append(i)
+    return np.array(out, np.int64)
+
+
+def _beside(idx, moved):
+    """pixels of other objects within SHADOW_PX of a moving object"""
+    if not len(moved) or SHADOW_PX <= 0:
+        return np.zeros(idx.shape, bool)
+    m = np.isin(idx, moved); k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SHADOW_PX + 1,) * 2)
+    return (cv2.dilate(m.astype(np.uint8), k) > 0) & ~m
+
+
+def stale_shadow(key, gt, mats_t, src):
+    """target pixels whose sample in this keyframe lay beside an object that has left since (src: flat sample index, -1 = none)"""
+    mv = _moved(key, mats_t)
+    if not len(mv):
+        return np.zeros(src.shape, bool)
+    was, now = _beside(key.idx, mv).ravel(), _beside(gt["idx"], mv)
+    r = np.where(src >= 0, was[np.maximum(src, 0)], False)
+    return r if src.ndim == 1 else r & ~now
+
+
 def reproject(key, gt, Pt, mats_t, min_w=0.004, want_w=False, sel=None):
     """Fetch colours for target pixels from keyframe `key` (all pixels, or only the flat indices `sel`).
     Everything (object motion, sky rays, projection, visibility test, bilinear fetch) runs in one compiled kernel.
@@ -89,19 +122,19 @@ def reproject(key, gt, Pt, mats_t, min_w=0.004, want_w=False, sel=None):
         if i < nobj:
             D[i] = key.mats[i] @ np.linalg.inv(Mt); hasD[i] = True
     s = np.arange(W * H, dtype=np.int64) if sel is None else np.ascontiguousarray(sel, np.int64)
-    rgb, valid, pur = _reproj(s, pos, idx, np.linalg.inv(Pt), key.P, D, hasD, *_flat(key),
+    rgb, valid, pur, src = _reproj(s, pos, idx, np.linalg.inv(Pt), key.P, D, hasD, *_flat(key),
                               key.cpos.astype(np.float64), float(key.pix), W, H, float(min_w))
     if sel is not None:
-        return (rgb, valid, pur) if want_w else (rgb, valid)
+        return (rgb, valid, pur, src) if want_w else (rgb, valid)
     if want_w:
-        return rgb.reshape(H, W, 3), valid.reshape(H, W), pur.reshape(H, W)
+        return rgb.reshape(H, W, 3), valid.reshape(H, W), pur.reshape(H, W), src.reshape(H, W)
     return rgb.reshape(H, W, 3), valid.reshape(H, W)
 
 
 @njit(parallel=True, cache=True, fastmath=True)
 def _reproj(sel, pos, idx, Pti, Pk, D, hasD, kpos, kidx, krgb, ktrust, cpos, pix, W, H, min_w):
     n = sel.size
-    out = np.zeros((n, 3), np.float32); valid = np.zeros(n, np.bool_); pur = np.zeros(n, np.float32)
+    out = np.zeros((n, 3), np.float32); valid = np.zeros(n, np.bool_); pur = np.zeros(n, np.float32); src = np.full(n, -1, np.int64)
     for q in prange(n):
         p = sel[q]
         y = p // W; x = p - y * W
@@ -131,7 +164,7 @@ def _reproj(sel, pos, idx, Pti, Pk, D, hasD, kpos, kidx, krgb, ktrust, cpos, pix
         fx0 = np.floor(su); fy0 = np.floor(sv)
         fx = su - fx0; fy = sv - fy0
         x0 = int(fx0); y0 = int(fy0)
-        ws = 0.0; r = 0.0; g = 0.0; b = 0.0; bs = 0.0
+        ws = 0.0; r = 0.0; g = 0.0; b = 0.0; bs = 0.0; best = 0.0
         for t in range(4):
             dx = t & 1; dy = t >> 1
             xi = x0 + dx; yi = y0 + dy
@@ -148,17 +181,19 @@ def _reproj(sel, pos, idx, Pti, Pk, D, hasD, kpos, kidx, krgb, ktrust, cpos, pix
             wy = fy if dy else 1.0 - fy
             wt = (wx * wy + 1e-4) * ktrust[j]
             bs += wx * wy + 1e-4
+            if wx * wy + 1e-4 > best:
+                best = wx * wy + 1e-4; src[q] = j
             r += krgb[j, 0] * wt; g += krgb[j, 1] * wt; b += krgb[j, 2] * wt; ws += wt
         pur[q] = ws / bs if bs > 0 else 0.0
         if ws > min_w:
             valid[q] = True
             out[q, 0] = r / ws; out[q, 1] = g / ws; out[q, 2] = b / ws
-    return out, valid, pur
+    return out, valid, pur, src
 
 
 def predict(t, ka, kb, gt, Pt, mats_t, thr=0.05, known_dirty=None, glossy_idx=None, mirror_idx=None):
-    ca, va, qa = reproject(ka, gt, Pt, mats_t, want_w=True)
-    cb, vb, qb = reproject(kb, gt, Pt, mats_t, want_w=True)
+    ca, va, qa, sa = reproject(ka, gt, Pt, mats_t, want_w=True)
+    cb, vb, qb, sb = reproject(kb, gt, Pt, mats_t, want_w=True)
     wa = (kb.f - t) / (kb.f - ka.f)
     # seen only through silhouette-contaminated samples: don't trust the colour (refilled from clean pixels of the
     # same object below), but no need to render it
@@ -178,7 +213,10 @@ def predict(t, ka, kb, gt, Pt, mats_t, thr=0.05, known_dirty=None, glossy_idx=No
     disagree = both_clean & (d > thr) & ~edge
     # real changes (shadows, highlights, reflections) are blobs; thin lines are resampling noise
     disagree = cv2.morphologyEx(disagree.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
-    dirty = hole | disagree
+    # every keyframe that sees this spot had a moving object right beside it, and the object is gone: its shadow would stay behind
+    za, zb = va & stale_shadow(ka, gt, mats_t, sa), vb & stale_shadow(kb, gt, mats_t, sb)
+    ghost = (za | zb) & (za | ~va) & (zb | ~vb)
+    dirty = hole | disagree | ghost
     gforce = np.zeros_like(dirty)
     if mirror_idx is not None and len(mirror_idx) and (kb.f - ka.f) > GLOSSY_SPAN:
         # mirror-like surfaces: two far keyframes agreeing proves nothing (each may reflect something different
@@ -340,7 +378,8 @@ def reuse(t, cache, gt, Pt, mats_t, pred, dirty, st, span, thr, known=None, glos
         sel = np.flatnonzero(lf & (paf == 0))                              # only pixels still undecided
         if sel.size == 0:
             break
-        c, v = reproject(ck, gt, Pt, mats_t, min_w=0.3, sel=sel)            # clean pixels only
+        c, v, _, src = reproject(ck, gt, Pt, mats_t, min_w=0.3, sel=sel, want_w=True)            # clean pixels only
+        v = v & ~(stale_shadow(ck, gt, mats_t, src) & ~_beside(idx, _moved(ck, mats_t)).ravel()[sel])
         r_ = rf[sel]
         ok = v & np.where(np.isnan(r_), age <= max_age_other, r_ * age <= thr) & ~(gf[sel] & (age > max_age_glossy))
         si = sel[ok]; of[si] = c[ok]; lf[si] = False; n += int(ok.sum())

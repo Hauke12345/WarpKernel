@@ -44,6 +44,10 @@ For a long animation, do a trial first: `--scale 50` with a short `--frames` ran
 - **Two keyframes agreeing does not prove a pixel is right.** Mirrors can reflect different things that happen to match,
   and a cube turned 180° looks the same. That is why mirrors always go through the patch cache, and why `--max-rot`
   adds keyframes when an object turns a lot. Don't switch these off to gain speed.
+- **A spot seen by only one keyframe has nothing to disagree with.** If a moving object stood right beside it in that
+  keyframe, its contact shadow is baked into the colour and stays behind as a ghost outline. Such pixels are rendered
+  again (`stale_shadow` in `warp.py`). This costs time in scenes where objects drive over a visible floor (about 1.6x
+  instead of more in the test clip).
 - **Keep the light tree on for patches.** Without it, patches are cheaper but visibly noisier in scenes with many small
   emitters.
 - **Lower resolution for keyframes or patches was tried and dropped.** Half-res patches gave wrong reflections, and
@@ -57,6 +61,7 @@ For a long animation, do a trial first: `--scale 50` with a short `--frames` ran
 |---|---|
 | wrong shading or shadow on a moving object | `--max-rot 20` (more keyframes) |
 | stale or wrong reflections | `--thr 0.05` |
+| dark outline left behind where an object stood (stale contact shadow) | raise `KF_SHADOW` (env, pixels; default 20 at 960 px width); 0 switches the test off |
 | patch seams, blotches | `--thr 0.05`; check that the scene's denoiser settings were not changed by hand |
 | too slow, mostly re-rendering | look at `summary.json` → `deforming`, mirrors, volumes; those are re-rendered on purpose |
 | artifacts everywhere | `--split 0.2` (more keyframes) |

@@ -136,7 +136,21 @@ def mats_at(f):
     return {i: np.array(ms[f - f0], dtype=np.float64) for i, ms in mov_idx.items()}
 
 
+GB = {}
+
+
+def all_gbufs():
+    """Geometry passes for every frame in one go: switching view layers forces a scene sync, so do it only once."""
+    for f in range(f0, f1 + 1):
+        sc.frame_set(f)
+        cost["gbuf"] += render_layer(sc, "GBuf", tmp); calls["gbuf"] += 1
+        g = read_layer(tmp, "GBuf"); np.save(f"{out}/_gp_{f:04d}.npy", g["pos"]); np.save(f"{out}/_gi_{f:04d}.npy", g["idx"])
+        GB[f] = cam_matrix(sc)
+
+
 def get_gbuf(f):
+    if f in GB:
+        return dict(pos=np.load(f"{out}/_gp_{f:04d}.npy"), idx=np.load(f"{out}/_gi_{f:04d}.npy")), GB[f]
     if REAL:
         sc.frame_set(f)
         cost["gbuf"] += render_layer(sc, "GBuf", tmp); calls["gbuf"] += 1
@@ -203,6 +217,9 @@ def intra_key(f, g):
     return img
 
 
+MAX_GAP = int(os.environ.get("KF_MAX_GAP", "0"))
+
+
 def turn_angle(i, a, b):
     """Rotation (degrees) of moving object i between frames a and b."""
     Ra, Rb = np.array(mov_idx[i][a - f0])[:3, :3], np.array(mov_idx[i][b - f0])[:3, :3]
@@ -215,6 +232,8 @@ def must_split(a, b):
     """Scene knowledge: if a visible moving object turns a lot between two keyframes, its shading and shadow can change
     and come back (a cube turned 180 degrees looks the same), so the two keyframes may agree by coincidence.
     Force a keyframe in between when any such object (>0.2% of the frame) turns more than MAX_ROT degrees."""
+    if MAX_GAP and b - a > MAX_GAP:                    # soft moving shadows can come and go between far keyframes
+        return True
     if not MAX_ROT or b - a < 3:
         return False
     for i in mov_idx:
@@ -327,6 +346,8 @@ def finish(t, a, b, pred, dirty, g, stats):
 log = []
 keys = {}
 gcache = {}
+if REAL:
+    all_gbufs()
 keys[f0] = make_key(f0)
 if not HAVE_BASE:
     set_overhead(cost["key"])            # first keyframe = measured cost of a full frame
@@ -340,7 +361,7 @@ while stack:
     m = (a + b) // 2
     g, P = get_gbuf(m)
     if must_split(a, b):
-        print(f"interval {a}-{b}: a moving object turns more than {MAX_ROT:g} degrees -> keyframe {m}", flush=True)
+        print(f"interval {a}-{b}: forced keyframe {m} (rotation or gap)", flush=True)
         keys[m] = make_key(m, g, P)
         log.append(dict(frame=m, key=True, reason="rotation"))
         stack += [(a, m), (m, b)]
@@ -391,6 +412,8 @@ while stack:
             cache = ([c for c in cache if t - c.f < MAXAGE] + [ck])[-8:]
     print(f"  accepted {a}-{b}", flush=True)
 
+for f in GB:
+    os.remove(f"{out}/_gp_{f:04d}.npy"); os.remove(f"{out}/_gi_{f:04d}.npy")
 wall = time.time() - T0
 render_cost = cost["key"] + cost["gbuf"] + cost["residual"]
 summary = dict(scene=which, mode=mode, thr=thr, split=split, frames=f1 - f0 + 1, first=f0, last=f1,

@@ -118,6 +118,22 @@ def load_blend(path):
     return prepare(sc, spp), warn
 
 
+def share_meshes(sc):
+    """Cycles bakes the object transform into every mesh that has a single user, which rebuilds that geometry on each
+    render call even with persistent data. A second, microscopic user far below the scene keeps all meshes instanced,
+    so a small border render costs milliseconds instead of a full scene sync."""
+    from mathutils import Matrix
+    lo = min((o.matrix_world.translation.z for o in sc.objects), default=0.0) - 50.0
+    done = set()
+    for o in list(sc.objects):
+        if o.type != "MESH" or o.modifiers or o.data.shape_keys or o.data.name in done or o.data.users != 1:
+            continue
+        done.add(o.data.name)
+        t = bpy.data.objects.new("~share", o.data)
+        sc.collection.objects.link(t)
+        t.matrix_world = Matrix.Translation((0, 0, lo)) @ Matrix.Scale(1e-4, 4)
+
+
 def prepare(sc, spp):
     """Common setup: Cycles CPU, fixed seed and sample count, OIDN, Beauty + GBuf view layers, unique pass indices."""
     for o in list(bpy.data.objects):
@@ -141,6 +157,7 @@ def prepare(sc, spp):
         im.media_type = "MULTI_LAYER_IMAGE"
     im.file_format = "OPEN_EXR_MULTILAYER"; im.color_depth = "32"; im.exr_codec = "NONE"
 
+    share_meshes(sc)
     for i, o in enumerate(sorted(bpy.data.objects, key=lambda o: o.name)):
         o.pass_index = i + 1
     vl = bpy.context.view_layer if bpy.context.view_layer in list(sc.view_layers) else sc.view_layers[0]
